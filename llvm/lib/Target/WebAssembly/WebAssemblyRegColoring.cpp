@@ -14,25 +14,56 @@
 ///
 /// This code is modeled after lib/CodeGen/StackSlotColoring.cpp.
 ///
+/// At -O0 (fork-only, swifthost) the pass colors only functions whose locals
+/// would need more than -wasm-o0-reg-coloring-threshold value cells, and
+/// computes the analyses it needs for those functions itself, so that ordinary
+/// -O0 functions keep one local per virtual register and their exact debug
+/// info.
+///
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/WebAssemblyMCTargetDesc.h"
 #include "WebAssembly.h"
 #include "WebAssemblyMachineFunctionInfo.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/SlotIndexes.h"
+#include "llvm/IR/PassInstrumentation.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace llvm;
 
 #define DEBUG_TYPE "wasm-reg-coloring"
 
+// Fork-only (swifthost, SC-0046). Without coloring every virtual register
+// that is not stackified becomes its own local, so at -O0 a long function gets
+// one local per temporary. WAMR's interpreters count a function's params and
+// locals in 32-bit cells (i64/f64 = 2, v128 = 4) and refuse more than 32,767
+// (fast interpreter) or 65,535 cells. 4,096 cells keep every uncolored
+// function at an eighth of the smaller limit, which leaves room for the
+// operand stack and the constants the fast interpreter also keeps in cells,
+// and only touches functions far larger than hand-written ones.
+static cl::opt<unsigned> O0ColoringThreshold(
+    "wasm-o0-reg-coloring-threshold", cl::Hidden, cl::init(4096),
+    cl::desc("WebAssembly: at -O0, color the registers of functions whose "
+             "params and locals need more than this many 32-bit cells"));
+
 namespace {
 class WebAssemblyRegColoring final : public MachineFunctionPass {
+  bool Optimize;
+
 public:
   static char ID; // Pass identification, replacement for typeid
-  WebAssemblyRegColoring() : MachineFunctionPass(ID) {}
+  WebAssemblyRegColoring(CodeGenOptLevel OptLevel)
+      : MachineFunctionPass(ID), Optimize(OptLevel != CodeGenOptLevel::None) {}
+  WebAssemblyRegColoring() : WebAssemblyRegColoring(CodeGenOptLevel::Default) {}
 
   StringRef getPassName() const override {
     return "WebAssembly Register Coloring";
@@ -40,8 +71,12 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesCFG();
-    AU.addRequired<LiveIntervalsWrapperPass>();
-    AU.addRequired<MachineBlockFrequencyInfoWrapperPass>();
+    // At -O0 the analyses are computed only for the functions that get
+    // colored (see runOnMachineFunction).
+    if (Optimize) {
+      AU.addRequired<LiveIntervalsWrapperPass>();
+      AU.addRequired<MachineBlockFrequencyInfoWrapperPass>();
+    }
     AU.addPreserved<MachineBlockFrequencyInfoWrapperPass>();
     AU.addPreservedID(MachineDominatorsID);
     MachineFunctionPass::getAnalysisUsage(AU);
@@ -57,8 +92,8 @@ char WebAssemblyRegColoring::ID = 0;
 INITIALIZE_PASS(WebAssemblyRegColoring, DEBUG_TYPE,
                 "Minimize number of registers used", false, false)
 
-FunctionPass *llvm::createWebAssemblyRegColoring() {
-  return new WebAssemblyRegColoring();
+FunctionPass *llvm::createWebAssemblyRegColoring(CodeGenOptLevel OptLevel) {
+  return new WebAssemblyRegColoring(OptLevel);
 }
 
 // Compute the total spill weight for VReg.
@@ -217,6 +252,35 @@ static void undefInvalidDbgValues(
   }
 }
 
+// Fork-only (SC-0046): the 32-bit value cells that the params and locals of
+// MF would take without coloring (the registers that RegNumbering numbers).
+static unsigned countLocalCells(const MachineFunction &MF) {
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const WebAssemblyFunctionInfo &MFI = *MF.getInfo<WebAssemblyFunctionInfo>();
+  unsigned Cells = 0;
+  for (unsigned I = 0, E = MRI.getNumVirtRegs(); I < E; ++I) {
+    Register VReg = Register::index2VirtReg(I);
+    if (MFI.isVRegStackified(VReg) || MRI.use_empty(VReg))
+      continue;
+    switch (MRI.getRegClass(VReg)->getID()) {
+    case WebAssembly::I64RegClassID:
+    case WebAssembly::F64RegClassID:
+      Cells += 2;
+      break;
+    case WebAssembly::V128RegClassID:
+      Cells += 4;
+      break;
+    default:
+      Cells += 1;
+      break;
+    }
+  }
+  return Cells;
+}
+
+static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
+                           const MachineBlockFrequencyInfo *MBFI);
+
 bool WebAssemblyRegColoring::runOnMachineFunction(MachineFunction &MF) {
   LLVM_DEBUG({
     dbgs() << "********** Register Coloring **********\n"
@@ -230,10 +294,33 @@ bool WebAssemblyRegColoring::runOnMachineFunction(MachineFunction &MF) {
   if (MF.exposesReturnsTwice())
     return false;
 
+  if (Optimize)
+    return colorRegisters(
+        MF, &getAnalysis<LiveIntervalsWrapperPass>().getLIS(),
+        &getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI());
+
+  // Fork-only (SC-0046): at -O0 only functions above the threshold, with
+  // analyses computed here and freed on return. Nothing after this pass uses
+  // them.
+  unsigned Cells = countLocalCells(MF);
+  if (Cells <= O0ColoringThreshold)
+    return false;
+  LLVM_DEBUG(dbgs() << "Coloring at -O0: " << Cells << " cells\n");
+  MachineFunctionAnalysisManager MFAM;
+  MFAM.registerPass([] { return PassInstrumentationAnalysis(); });
+  MFAM.registerPass([] { return SlotIndexesAnalysis(); });
+  MFAM.registerPass([] { return MachineDominatorTreeAnalysis(); });
+  MFAM.registerPass([] { return LiveIntervalsAnalysis(); });
+  MFAM.registerPass([] { return MachineBranchProbabilityAnalysis(); });
+  MFAM.registerPass([] { return MachineLoopAnalysis(); });
+  MFAM.registerPass([] { return MachineBlockFrequencyAnalysis(); });
+  return colorRegisters(MF, &MFAM.getResult<LiveIntervalsAnalysis>(MF),
+                        &MFAM.getResult<MachineBlockFrequencyAnalysis>(MF));
+}
+
+static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
+                           const MachineBlockFrequencyInfo *MBFI) {
   MachineRegisterInfo *MRI = &MF.getRegInfo();
-  LiveIntervals *Liveness = &getAnalysis<LiveIntervalsWrapperPass>().getLIS();
-  const MachineBlockFrequencyInfo *MBFI =
-      &getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
   WebAssemblyFunctionInfo &MFI = *MF.getInfo<WebAssemblyFunctionInfo>();
 
   // We don't preserve SSA form.
