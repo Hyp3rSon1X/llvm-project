@@ -7,6 +7,7 @@ add_llvm_component_library(LLVMCore
   BasicBlock.cpp
   BuiltinGCs.cpp
   Comdat.cpp
+  CompilationCancellation.cpp
   ConstantFold.cpp
   ConstantFPRange.cpp
   ConstantRange.cpp

@@ -14,6 +14,7 @@
 
 #include "llvm/Analysis/LoopPass.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -171,6 +172,12 @@ bool LPPassManager::runOnFunction(Function &F) {
     FunctionSize = F.getInstructionCount();
   }
   while (!LQ.empty()) {
+    // Fork-only (swifthost): a cancelled compilation runs no further loop pass
+    // (see llvm/IR/CompilationCancellation.h).
+    if (isCancellationRequested(F.getContext())) {
+      LQ.clear();
+      break;
+    }
     CurrentLoopDeleted = false;
     CurrentLoop = LQ.back();
 

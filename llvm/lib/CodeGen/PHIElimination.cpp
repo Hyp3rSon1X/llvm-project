@@ -36,6 +36,8 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/CompilationCancellation.h"
+#include "llvm/IR/Function.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -215,6 +217,10 @@ bool PHIEliminationImpl::run(MachineFunction &MF) {
   MachineDomTreeUpdater MDTU(MDT, MachineDomTreeUpdater::UpdateStrategy::Lazy);
 
   bool Changed = false;
+  // Fork-only (swifthost): a cancelled compilation runs no further pass (see
+  // llvm/IR/CompilationCancellation.h), so stop between registers or blocks;
+  // every edge split and every PHI lowered so far is complete.
+  const LLVMContext &Ctx = MF.getFunction().getContext();
 
   // Split critical edges to help the coalescer.
   if (!DisableEdgeSplitting && (LV || LIS)) {
@@ -224,6 +230,8 @@ bool PHIEliminationImpl::run(MachineFunction &MF) {
     if (LV) {
       LiveInSets.resize(MF.size());
       for (unsigned Index = 0, e = MRI->getNumVirtRegs(); Index != e; ++Index) {
+        if (isCancellationRequested(Ctx))
+          return false; // Nothing changed yet.
         // Set the bit for this register for each MBB where it is
         // live-through or live-in (killed).
         Register VirtReg = Register::index2VirtReg(Index);
@@ -233,7 +241,11 @@ bool PHIEliminationImpl::run(MachineFunction &MF) {
         LiveVariables::VarInfo &VI = LV->getVarInfo(VirtReg);
         SparseBitVector<>::iterator AliveBlockItr = VI.AliveBlocks.begin();
         SparseBitVector<>::iterator EndItr = VI.AliveBlocks.end();
+        unsigned Steps = 0;
         while (AliveBlockItr != EndItr) {
+          // A register live through many blocks takes long on its own.
+          if (++Steps % 1024 == 0 && isCancellationRequested(Ctx))
+            return false;
           unsigned BlockNum = *(AliveBlockItr++);
           LiveInSets[BlockNum].set(Index);
         }
@@ -247,9 +259,12 @@ bool PHIEliminationImpl::run(MachineFunction &MF) {
       }
     }
 
-    for (auto &MBB : MF)
+    for (auto &MBB : MF) {
+      if (isCancellationRequested(Ctx))
+        return Changed;
       Changed |=
           SplitPHIEdges(MF, MBB, MLI, (LV ? &LiveInSets : nullptr), MDTU);
+    }
   }
 
   // This pass takes the function out of SSA form.
@@ -260,8 +275,11 @@ bool PHIEliminationImpl::run(MachineFunction &MF) {
     analyzePHINodes(MF);
 
   // Eliminate PHI instructions by inserting copies into predecessor blocks.
-  for (auto &MBB : MF)
+  for (auto &MBB : MF) {
+    if (isCancellationRequested(Ctx))
+      break;
     Changed |= EliminatePHINodes(MF, MBB);
+  }
 
   // Remove dead IMPLICIT_DEF instructions.
   for (MachineInstr *DefMI : ImpDefs) {

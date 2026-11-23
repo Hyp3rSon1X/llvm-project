@@ -64,6 +64,7 @@
 #include "llvm/Config/config.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Comdat.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -2540,6 +2541,22 @@ bool AsmPrinter::doFinalization(Module &M) {
   // accesses to MF specific features at the module level and so that
   // we can conditionalize accesses based on whether or not it is nullptr.
   MF = nullptr;
+
+  // Fork-only (swifthost): a cancelled compilation stopped the pass manager
+  // part-way (see llvm/IR/CompilationCancellation.h), so functions may be
+  // missing from the module's output. Emit nothing (the object writer runs in
+  // OutStreamer->finish()) and only release what the emission would release.
+  if (isCancellationRequested(M.getContext())) {
+    EHHandlers.clear();
+    Handlers.erase(Handlers.begin() + NumUserHandlers, Handlers.end());
+    DD = nullptr;
+    MMI = nullptr;
+    AddrLabelSymbols = nullptr;
+    OutStreamer->reset();
+    OwnedMLI.reset();
+    OwnedMDT.reset();
+    return false;
+  }
 
   std::vector<GlobalVariable *> GlobalsToTag;
   for (GlobalVariable &G : M.globals()) {
