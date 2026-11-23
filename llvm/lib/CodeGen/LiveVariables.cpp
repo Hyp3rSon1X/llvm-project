@@ -35,6 +35,8 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/CompilationCancellation.h"
+#include "llvm/IR/Function.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
@@ -578,6 +580,10 @@ void LiveVariables::runOnBlock(MachineBasicBlock *MBB, unsigned NumRegs) {
   DistanceMap.clear();
   unsigned Dist = 0;
   for (MachineInstr &MI : *MBB) {
+    // Fork-only (swifthost): one block can take long (live-through marking of
+    // many uses); analyze() stops at its next block once cancelled.
+    if (isCancellationRequested(MF->getFunction().getContext()))
+      return;
     if (MI.isDebugOrPseudoInstr())
       continue;
     DistanceMap.insert(std::make_pair(&MI, Dist++));
@@ -644,6 +650,15 @@ void LiveVariables::analyze(MachineFunction &mf) {
   df_iterator_default_set<MachineBasicBlock*,16> Visited;
 
   for (MachineBasicBlock *MBB : depth_first_ext(Entry, Visited)) {
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h), so stop between blocks and
+    // leave the kill flags as they are.
+    if (isCancellationRequested(MF->getFunction().getContext())) {
+      PhysRegDef.clear();
+      PhysRegUse.clear();
+      PHIVarInfo.clear();
+      return;
+    }
     runOnBlock(MBB, NumRegs);
 
     PhysRegDef.assign(NumRegs, nullptr);

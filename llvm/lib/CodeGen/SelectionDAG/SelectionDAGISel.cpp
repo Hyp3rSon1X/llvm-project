@@ -63,6 +63,7 @@
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
@@ -605,6 +606,15 @@ bool SelectionDAGISel::runOnMachineFunction(MachineFunction &mf) {
   if (FastISelFailed && EnableFastISelFallbackReport) {
     DiagnosticInfoISelFallback DiagFallback(Fn);
     Fn.getContext().diagnose(DiagFallback);
+  }
+
+  // Fork-only (swifthost): once the compilation is cancelled, blocks may be
+  // left unselected (see SelectAllBasicBlocks), and the steps below assume a
+  // fully selected function. No further pass runs on it; release the
+  // per-function state only.
+  if (isCancellationRequested(Fn.getContext())) {
+    FuncInfo->clear();
+    return true;
   }
 
   // Replace forward-declared registers with the registers containing
@@ -1683,6 +1693,17 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
   // Iterate over all basic blocks in the function.
   FuncInfo->VisitedBBs.assign(Fn.getMaxBlockNumber(), false);
   for (const BasicBlock *LLVMBB : RPOT) {
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h), so stop between blocks. The
+    // blocks not selected keep only their PHIs (no other instructions, no
+    // successors), and blocks reached only through them have no
+    // predecessors. The end-of-function steps that assume every block was
+    // selected (swifterror propagation, the EH state labels, and in
+    // runOnMachineFunction the register fix-ups, live-in copies and argument
+    // debug values) are skipped once cancelled; only the per-function state
+    // is released. Nothing else runs on this function.
+    if (isCancellationRequested(Fn.getContext()))
+      break;
     if (OptLevel != CodeGenOptLevel::None) {
       bool AllPredsVisited = true;
       for (const BasicBlock *Pred : predecessors(LLVMBB)) {
@@ -1899,13 +1920,20 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
     ElidedArgCopyInstrs.clear();
   }
 
+  // Fork-only (swifthost): see the cancellation check above.
+  bool Cancelled = isCancellationRequested(Fn.getContext());
+
   // AsynchEH: Report Block State under -AsynchEH
-  if (Fn.getParent()->getModuleFlag("eh-asynch"))
+  if (!Cancelled && Fn.getParent()->getModuleFlag("eh-asynch"))
     reportIPToStateForBlocks(MF);
 
   SP->copyToMachineFrameInfo(MF->getFrameInfo());
 
-  SwiftError->propagateVRegs();
+  // With unselected blocks, a block without predecessors would have no
+  // swifterror vreg to forward (SwiftErrorValueTracking::propagateVRegs
+  // reads the first predecessor's).
+  if (!Cancelled)
+    SwiftError->propagateVRegs();
 
   delete FastIS;
   SDB->clearDanglingDebugInfo();

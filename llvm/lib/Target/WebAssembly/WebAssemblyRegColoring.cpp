@@ -35,6 +35,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/SlotIndexes.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -315,7 +316,12 @@ bool WebAssemblyRegColoring::runOnMachineFunction(MachineFunction &MF) {
   MFAM.registerPass([] { return MachineBranchProbabilityAnalysis(); });
   MFAM.registerPass([] { return MachineLoopAnalysis(); });
   MFAM.registerPass([] { return MachineBlockFrequencyAnalysis(); });
-  return colorRegisters(MF, &MFAM.getResult<LiveIntervalsAnalysis>(MF),
+  LiveIntervals &LIS = MFAM.getResult<LiveIntervalsAnalysis>(MF);
+  // A cancelled compilation (see llvm/IR/CompilationCancellation.h) may have
+  // stopped LiveIntervals part-way.
+  if (isCancellationRequested(MF.getFunction().getContext()))
+    return false;
+  return colorRegisters(MF, &LIS,
                         &MFAM.getResult<MachineBlockFrequencyAnalysis>(MF));
 }
 
@@ -380,7 +386,13 @@ static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
   std::vector<std::unique_ptr<LiveIntervalUnion>> Unions(
       SortedIntervals.size());
   bool Changed = false;
+  const LLVMContext &Ctx = MF.getFunction().getContext();
   for (size_t I = 0, E = SortedIntervals.size(); I < E; ++I) {
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h). Nothing is rewritten yet, so
+    // stopping here leaves the function as it was.
+    if (isCancellationRequested(Ctx))
+      return false;
     LiveInterval *LI = SortedIntervals[I];
     Register Old = LI->reg();
     size_t Color = I;

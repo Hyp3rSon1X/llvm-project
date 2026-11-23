@@ -59,6 +59,7 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/Support/Debug.h"
 #include <limits>
 using namespace llvm;
@@ -319,6 +320,11 @@ bool WebAssemblyFixIrreducibleControlFlow::processRegion(
     }
 
     for (auto *LoopEntry : Graph.getLoopEntries()) {
+      // Fork-only (swifthost): a cancelled compilation runs no further pass
+      // (see llvm/IR/CompilationCancellation.h), so stop between loops. The
+      // loops processed so far are complete.
+      if (isCancellationRequested(MF.getFunction().getContext()))
+        return Changed;
       BlockSet InnerBlocks;
 
       auto EntrySCCId = Graph.getSCCId(LoopEntry);

@@ -12,6 +12,7 @@
 
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRPrintingPasses.h"
 #include "llvm/IR/LLVMContext.h"
@@ -1376,6 +1377,10 @@ bool FPPassManager::runOnFunction(Function &F) {
   llvm::TimeTraceScope FunctionScope("OptFunction", Name);
 
   for (unsigned Index = 0; Index < getNumContainedPasses(); ++Index) {
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h).
+    if (isCancellationRequested(F.getContext()))
+      break;
     FunctionPass *FP = getContainedPass(Index);
     bool LocalChanged = false;
 
@@ -1440,8 +1445,12 @@ bool FPPassManager::runOnFunction(Function &F) {
 bool FPPassManager::runOnModule(Module &M) {
   bool Changed = false;
 
-  for (Function &F : M)
+  for (Function &F : M) {
+    // Fork-only (swifthost): see llvm/IR/CompilationCancellation.h.
+    if (isCancellationRequested(M.getContext()))
+      break;
     Changed |= runOnFunction(F);
+  }
 
   return Changed;
 }
@@ -1494,6 +1503,9 @@ MPPassManager::runOnModule(Module &M) {
     InstrCount = initSizeRemarkInfo(M, FunctionToInstrCount);
 
   for (unsigned Index = 0; Index < getNumContainedPasses(); ++Index) {
+    // Fork-only (swifthost): see llvm/IR/CompilationCancellation.h.
+    if (isCancellationRequested(M.getContext()))
+      break;
     ModulePass *MP = getContainedPass(Index);
     bool LocalChanged = false;
 

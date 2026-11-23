@@ -35,6 +35,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/WasmEHFuncInfo.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/Target/TargetMachine.h"
 using namespace llvm;
@@ -2448,12 +2449,21 @@ void WebAssemblyCFGStackify::placeMarkers(MachineFunction &MF) {
   // We allocate one more than the number of blocks in the function to
   // accommodate for the possible fake block we may insert at the end.
   ScopeTops.resize(MF.getNumBlockIDs() + 1);
+  // Fork-only (swifthost): a cancelled compilation runs no further pass (see
+  // llvm/IR/CompilationCancellation.h), so stop between blocks;
+  // runOnMachineFunction then only cleans up.
+  const LLVMContext &Ctx = MF.getFunction().getContext();
   // Place the LOOP for MBB if MBB is the header of a loop.
-  for (auto &MBB : MF)
+  for (auto &MBB : MF) {
+    if (isCancellationRequested(Ctx))
+      return;
     placeLoopMarker(MBB);
+  }
 
   const MCAsmInfo *MCAI = MF.getTarget().getMCAsmInfo();
   for (auto &MBB : MF) {
+    if (isCancellationRequested(Ctx))
+      return;
     if (MBB.isEHPad()) {
       // Place the TRY/TRY_TABLE for MBB if MBB is the EH pad of an exception.
       if (MCAI->getExceptionHandlingType() == ExceptionHandling::Wasm &&
@@ -2648,6 +2658,11 @@ bool WebAssemblyCFGStackify::runOnMachineFunction(MachineFunction &MF) {
   // Place the BLOCK/LOOP/TRY/TRY_TABLE markers to indicate the beginnings of
   // scopes.
   placeMarkers(MF);
+  // Fork-only (swifthost): see placeMarkers.
+  if (isCancellationRequested(MF.getFunction().getContext())) {
+    cleanupFunctionData(MF);
+    return true;
+  }
 
   // Remove unnecessary instructions possibly introduced by try/end_trys.
   if (MCAI->getExceptionHandlingType() == ExceptionHandling::Wasm &&

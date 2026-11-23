@@ -41,6 +41,7 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/LaneBitmask.h"
@@ -4053,9 +4054,15 @@ bool RegisterCoalescer::copyCoalesceWorkList(
     MutableArrayRef<MachineInstr *> CurrList) {
   bool Progress = false;
   SmallPtrSet<MachineInstr *, 4> CurrentErasedInstrs;
+  const LLVMContext &Ctx = MF->getFunction().getContext();
   for (MachineInstr *&MI : CurrList) {
     if (!MI)
       continue;
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h), so stop joining. The copies
+    // left are kept as if they could not be joined, which is a valid state.
+    if (isCancellationRequested(Ctx))
+      break;
     // Skip instruction pointers that have already been erased, for example by
     // dead code elimination.
     if (ErasedInstrs.count(MI) || CurrentErasedInstrs.count(MI)) {
@@ -4222,6 +4229,9 @@ void RegisterCoalescer::joinAllIntervals() {
   // Coalesce intervals in MBB priority order.
   unsigned CurrDepth = std::numeric_limits<unsigned>::max();
   for (MBBPriorityInfo &MBB : MBBs) {
+    // Fork-only (swifthost): see copyCoalesceWorkList.
+    if (isCancellationRequested(MF->getFunction().getContext()))
+      break;
     // Try coalescing the collected local copies for deeper loops.
     if (JoinGlobalCopies && MBB.Depth < CurrDepth) {
       coalesceLocals();

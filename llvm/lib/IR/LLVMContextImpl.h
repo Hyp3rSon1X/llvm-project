@@ -41,6 +41,7 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/StringSaver.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -1680,6 +1681,9 @@ public:
 
   LLVMContext::YieldCallbackTy YieldCallback = nullptr;
   void *YieldOpaqueHandle = nullptr;
+
+  /// Fork-only (swifthost): see llvm/IR/CompilationCancellation.h.
+  const std::atomic<bool> *CancellationFlag = nullptr;
 
   DenseMap<const Value *, ValueName *> ValueNames;
 

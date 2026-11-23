@@ -38,6 +38,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/CompilationCancellation.h"
 #include "llvm/IR/ProfileSummary.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/MC/LaneBitmask.h"
@@ -171,6 +172,10 @@ void LiveIntervals::analyze(MachineFunction &fn) {
   VirtRegIntervals.resize(MRI->getNumVirtRegs());
 
   computeVirtRegs();
+  // Fork-only (swifthost): see computeVirtRegs. The physical register parts
+  // are skipped too; nothing uses this analysis once cancelled.
+  if (isCancellationRequested(MF->getFunction().getContext()))
+    return;
   computeRegMasks();
   computeLiveInRegUnits();
 
@@ -235,7 +240,13 @@ bool LiveIntervals::computeVirtRegInterval(LiveInterval &LI) {
 }
 
 void LiveIntervals::computeVirtRegs() {
+  const LLVMContext &Ctx = MF->getFunction().getContext();
   for (unsigned i = 0, e = MRI->getNumVirtRegs(); i != e; ++i) {
+    // Fork-only (swifthost): a cancelled compilation runs no further pass
+    // (see llvm/IR/CompilationCancellation.h), so stop here. The registers
+    // left out have no interval yet; getInterval() would compute one.
+    if (isCancellationRequested(Ctx))
+      return;
     Register Reg = Register::index2VirtReg(i);
     if (MRI->reg_nodbg_empty(Reg))
       continue;
