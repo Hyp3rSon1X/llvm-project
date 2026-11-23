@@ -25,6 +25,7 @@
 #include "MCTargetDesc/WebAssemblyMCTargetDesc.h"
 #include "WebAssembly.h"
 #include "WebAssemblyMachineFunctionInfo.h"
+#include "llvm/CodeGen/LiveIntervalUnion.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
@@ -370,6 +371,14 @@ static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
   SmallVector<SmallVector<LiveInterval *, 4>, 16> Assignments(
       SortedIntervals.size());
   BitVector UsedColors(SortedIntervals.size());
+  // Fork-only (swifthost, SC-0046): the segments of the intervals assigned to
+  // each color, so that trying a color is one interference query instead of
+  // one overlap test per interval assigned to it, which is quadratic in the
+  // number of registers (minutes for a function of 120,000 registers at -O0).
+  // Same answers as the overlap tests, so the same coloring.
+  LiveIntervalUnion::Allocator UnionAlloc;
+  std::vector<std::unique_ptr<LiveIntervalUnion>> Unions(
+      SortedIntervals.size());
   bool Changed = false;
   for (size_t I = 0, E = SortedIntervals.size(); I < E; ++I) {
     LiveInterval *LI = SortedIntervals[I];
@@ -382,12 +391,10 @@ static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
       for (unsigned C : UsedColors.set_bits()) {
         if (MRI->getRegClass(SortedIntervals[C]->reg()) != RC)
           continue;
-        for (LiveInterval *OtherLI : Assignments[C])
-          if (!OtherLI->empty() && OtherLI->overlaps(*LI))
-            goto continue_outer;
+        if (LiveIntervalUnion::Query(*LI, *Unions[C]).checkInterference())
+          continue;
         Color = C;
         break;
-      continue_outer:;
       }
 
     Register New = SortedIntervals[Color]->reg();
@@ -395,6 +402,9 @@ static bool colorRegisters(MachineFunction &MF, LiveIntervals *Liveness,
     Changed |= Old != New;
     UsedColors.set(Color);
     Assignments[Color].push_back(LI);
+    if (!Unions[Color])
+      Unions[Color] = std::make_unique<LiveIntervalUnion>(UnionAlloc);
+    Unions[Color]->unify(*LI, *LI);
     // If we reassigned the stack pointer, update the debug frame base info.
     if (Old != New && MFI.isFrameBaseVirtual() && MFI.getFrameBaseVreg() == Old)
       MFI.setFrameBaseVreg(New);
