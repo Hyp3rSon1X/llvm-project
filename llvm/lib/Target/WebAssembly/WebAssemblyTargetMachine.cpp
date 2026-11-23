@@ -637,12 +637,11 @@ void WebAssemblyPassConfig::addPreEmitPass() {
   // duplication.
   addPass(createWebAssemblyRegStackify(getOptLevel()));
 
-  if (getOptLevel() != CodeGenOptLevel::None) {
-    // Run the register coloring pass to reduce the total number of registers.
-    // This runs after stackification so that it doesn't consider registers
-    // that become stackified.
-    addPass(createWebAssemblyRegColoring());
-  }
+  // Run the register coloring pass to reduce the total number of registers.
+  // This runs after stackification so that it doesn't consider registers
+  // that become stackified. At -O0 it colors only very large functions
+  // (fork-only, see WebAssemblyRegColoring.cpp).
+  addPass(createWebAssemblyRegColoring(getOptLevel()));
 
   // Sort the blocks of the CFG into topological order, a prerequisite for
   // BLOCK and LOOP markers.
